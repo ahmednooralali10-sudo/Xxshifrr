@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-import os, io, json, time, uuid, shutil, zipfile, tarfile, threading, subprocess
+"""XORE FILE MANAGER V2 - private, single-admin project workspace for Render."""
+import os, io, re, json, time, uuid, shutil, zipfile, tarfile, sqlite3, threading, subprocess, signal, hashlib, tempfile
 from pathlib import Path
 from functools import wraps
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify, session, redirect, render_template_string, send_file, abort
 from werkzeug.utils import secure_filename
 
@@ -13,427 +15,689 @@ try:
     import rarfile
 except Exception:
     rarfile = None
+try:
+    import resource
+except Exception:
+    resource = None
 
 APP_DIR = Path(__file__).resolve().parent
-DATA_DIR = Path(os.environ.get("DATA_DIR", APP_DIR / "data")).resolve()
-ROOT = (DATA_DIR / "workspace").resolve()
-ROOT.mkdir(parents=True, exist_ok=True)
-SECRET = os.environ.get("SECRET_KEY", "change-this-secret-before-deploying")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "change-me-now")
-MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "300"))
+DATA_DIR = Path(os.environ.get('DATA_DIR', str(APP_DIR / 'data'))).resolve()
+WORKSPACE = DATA_DIR / 'workspace'
+DB_PATH = DATA_DIR / 'xore.sqlite3'
+WORKSPACE.mkdir(parents=True, exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+SECRET_KEY = os.environ.get('SECRET_KEY', 'CHANGE_ME_TO_A_LONG_RANDOM_SECRET')
+ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', 'CHANGE_ME_NOW')
+MAX_UPLOAD_MB = int(os.environ.get('MAX_UPLOAD_MB', '500'))
+MAX_PROJECT_MB = int(os.environ.get('MAX_PROJECT_MB', '900'))
+MAX_FILE_EDIT_MB = int(os.environ.get('MAX_FILE_EDIT_MB', '3'))
+MAX_ACTIVE_JOBS = int(os.environ.get('MAX_ACTIVE_JOBS', '1'))
+JOB_MEMORY_MB = int(os.environ.get('JOB_MEMORY_MB', '256'))
+JOB_CPU_SECONDS = int(os.environ.get('JOB_CPU_SECONDS', '180'))
+JOB_WALL_SECONDS = int(os.environ.get('JOB_WALL_SECONDS', '3600'))
+INSTALL_TIMEOUT = int(os.environ.get('INSTALL_TIMEOUT', '240'))
+COMMAND_TIMEOUT = int(os.environ.get('COMMAND_TIMEOUT', '45'))
+MAX_LOG_CHARS = int(os.environ.get('MAX_LOG_CHARS', '150000'))
 
 app = Flask(__name__)
-app.secret_key = SECRET
-app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
-processes = {}
-process_lock = threading.Lock()
+app.secret_key = SECRET_KEY
+app.config['MAX_CONTENT_LENGTH'] = MAX_UPLOAD_MB * 1024 * 1024
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = os.environ.get('COOKIE_SECURE', '1') == '1'
 
-def logged_in(fn):
-    @wraps(fn)
-    def wrapper(*a, **kw):
-        if not session.get("ok"):
-            if request.path.startswith("/api/"):
-                return jsonify(error="يلزم تسجيل الدخول"), 401
-            return redirect("/")
-        return fn(*a, **kw)
-    return wrapper
+LOCK = threading.RLock()
+PROCESSES = {}  # in-memory handles; durable status/logs live in SQLite
 
-def safe_path(rel=""):
-    rel = (rel or "").replace("\\", "/").strip("/")
-    p = (ROOT / rel).resolve()
-    if p != ROOT and ROOT not in p.parents:
-        abort(400, "مسار غير مسموح")
-    return p
 
-def relpath(p):
-    return str(p.resolve().relative_to(ROOT)).replace("\\", "/")
-
-def tree(path, depth=0):
-    out = []
+@contextmanager
+def db():
+    con = sqlite3.connect(DB_PATH, timeout=20)
+    con.row_factory = sqlite3.Row
     try:
-        entries = sorted(path.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
-    except (PermissionError, FileNotFoundError):
-        return out
-    for p in entries:
-        if p.name.startswith(".") and p.name in {".git"}:
-            continue
-        item = {"name": p.name, "path": relpath(p), "dir": p.is_dir(),
-                "size": p.stat().st_size if p.is_file() else 0,
-                "modified": int(p.stat().st_mtime)}
-        out.append(item)
-    return out
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
-def extract_archive(src, dest):
-    name = src.name.lower()
+
+def init_db():
+    with db() as con:
+        con.executescript('''
+        CREATE TABLE IF NOT EXISTS jobs(
+          id TEXT PRIMARY KEY, project TEXT NOT NULL, entry TEXT NOT NULL,
+          status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+          log TEXT NOT NULL DEFAULT '', exit_code INTEGER, pid INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        ''')
+        # Processes cannot survive a Render deploy/restart. Preserve their logs and mark them honestly.
+        con.execute("UPDATE jobs SET status='interrupted', updated=? WHERE status='running'", (time.time(),))
+
+
+def require_login(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not session.get('authenticated'):
+            if request.path.startswith('/api/'):
+                return jsonify(error='يلزم تسجيل الدخول'), 401
+            return redirect('/')
+        return fn(*args, **kwargs)
+    return wrapped
+
+
+def clean_rel(value):
+    value = str(value or '').replace('\\', '/').strip()
+    if '\x00' in value:
+        raise ValueError('مسار غير صالح')
+    while value.startswith('./'):
+        value = value[2:]
+    return value.strip('/')
+
+
+def safe_path(value=''):
+    rel = clean_rel(value)
+    target = (WORKSPACE / rel).resolve()
+    if target != WORKSPACE and WORKSPACE not in target.parents:
+        raise ValueError('المسار خارج مساحة العمل')
+    return target
+
+
+def rel_path(path):
+    return path.resolve().relative_to(WORKSPACE).as_posix()
+
+
+def project_size(path):
+    total = 0
+    for p in path.rglob('*'):
+        try:
+            if p.is_file() and not p.is_symlink():
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def ensure_project_budget(path, extra=0):
+    size = project_size(path) + extra
+    if size > MAX_PROJECT_MB * 1024 * 1024:
+        raise ValueError(f'حجم المشروع سيتجاوز الحد المحدد ({MAX_PROJECT_MB}MB)')
+
+
+def append_log(job_id, text):
+    if not text:
+        return
+    with db() as con:
+        row = con.execute('SELECT log FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if not row:
+            return
+        updated = (row['log'] + text)[-MAX_LOG_CHARS:]
+        con.execute('UPDATE jobs SET log=?, updated=? WHERE id=?', (updated, time.time(), job_id))
+
+
+def set_job(job_id, **fields):
+    if not fields:
+        return
+    fields['updated'] = time.time()
+    keys = list(fields)
+    with db() as con:
+        con.execute('UPDATE jobs SET ' + ','.join(k+'=?' for k in keys) + ' WHERE id=?',
+                    [fields[k] for k in keys] + [job_id])
+
+
+def active_jobs():
+    with db() as con:
+        return con.execute("SELECT * FROM jobs WHERE status='running' ORDER BY created DESC").fetchall()
+
+
+def linux_limits():
+    """Apply inherited per-process limits on Linux. These are guardrails, not a VM/container."""
+    if not resource:
+        return
+    try:
+        memory = JOB_MEMORY_MB * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+        resource.setrlimit(resource.RLIMIT_CPU, (JOB_CPU_SECONDS, JOB_CPU_SECONDS + 10))
+        file_bytes = 128 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+        if hasattr(resource, 'RLIMIT_CORE'):
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        if hasattr(resource, 'RLIMIT_NPROC'):
+            resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
+    except Exception:
+        pass
+
+
+def limited_command(args):
+    # Prefer util-linux prlimit (safer than preexec_fn inside a threaded web server).
+    prlimit = shutil.which('prlimit')
+    if prlimit and os.name == 'posix':
+        mem = JOB_MEMORY_MB * 1024 * 1024
+        return [prlimit, f'--as={mem}', f'--cpu={JOB_CPU_SECONDS}:{JOB_CPU_SECONDS + 10}',
+                '--fsize=134217728:134217728', '--nofile=128:128', '--', *args], None
+    return args, (linux_limits if resource and os.name == 'posix' else None)
+
+
+def run_capture(args, cwd, timeout, limits=True):
+    preexec = None
+    if limits:
+        args, preexec = limited_command(args)
+    return subprocess.run(args, cwd=str(cwd), capture_output=True, text=True,
+                          errors='replace', timeout=timeout, preexec_fn=preexec)
+
+
+def wall_watchdog(job_id, proc, wall_started):
+    while proc.poll() is None:
+        if time.time() - wall_started > JOB_WALL_SECONDS:
+            append_log(job_id, '\n[XORE] تم إيقاف المشروع لتجاوز مدة التشغيل المسموحة.\n')
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except Exception:
+                try: proc.terminate()
+                except Exception: pass
+            return
+        time.sleep(2)
+
+
+def reader(job_id, proc, wall_started):
+    try:
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            append_log(job_id, line)
+        code = proc.wait(timeout=8)
+    except Exception as exc:
+        code = -1
+        append_log(job_id, f'\n[XORE] خطأ في متابعة العملية: {exc}\n')
+    with db() as con:
+        row = con.execute('SELECT status FROM jobs WHERE id=?', (job_id,)).fetchone()
+    was_stopped = bool(row and row['status'] == 'stopped')
+    status = 'stopped' if was_stopped or code == 0 else 'error'
+    set_job(job_id, status=status, exit_code=code, pid=None)
+    append_log(job_id, f'\n[XORE] انتهت العملية برمز خروج {code}.\n')
+    with LOCK:
+        PROCESSES.pop(job_id, None)
+
+
+def safe_extract(archive, dest):
     dest.mkdir(parents=True, exist_ok=True)
-    if name.endswith(".zip"):
-        with zipfile.ZipFile(src) as z:
-            for info in z.infolist():
-                target = (dest / info.filename).resolve()
+    name = archive.name.lower()
+    if name.endswith('.zip'):
+        with zipfile.ZipFile(archive) as z:
+            infos = z.infolist()
+            if len(infos) > 20000:
+                raise ValueError('الأرشيف يحتوي عناصر كثيرة جداً')
+            expanded = sum(i.file_size for i in infos)
+            if expanded > MAX_PROJECT_MB * 1024 * 1024:
+                raise ValueError('الحجم بعد فك الضغط يتجاوز حد المشروع')
+            for i in infos:
+                target = (dest / i.filename).resolve()
                 if target != dest and dest not in target.parents:
-                    raise ValueError("الأرشيف يحتوي مساراً غير آمن")
-            z.extractall(dest)
-    elif name.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz")):
-        with tarfile.open(src, "r:*") as t:
-            for m in t.getmembers():
+                    raise ValueError('الأرشيف يحتوي مساراً غير آمن')
+                if i.is_dir():
+                    (dest / i.filename).mkdir(parents=True, exist_ok=True)
+                else:
+                    (dest / i.filename).parent.mkdir(parents=True, exist_ok=True)
+                    with z.open(i) as src, open(dest / i.filename, 'wb') as out:
+                        shutil.copyfileobj(src, out)
+    elif name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz')):
+        with tarfile.open(archive, 'r:*') as tf:
+            members = tf.getmembers()
+            if len(members) > 20000 or sum(max(0, m.size) for m in members) > MAX_PROJECT_MB * 1024 * 1024:
+                raise ValueError('الأرشيف يتجاوز حدود الاستخراج')
+            for m in members:
                 target = (dest / m.name).resolve()
                 if target != dest and dest not in target.parents:
-                    raise ValueError("الأرشيف يحتوي مساراً غير آمن")
-            t.extractall(dest, filter="data")
-    elif name.endswith(".7z"):
+                    raise ValueError('الأرشيف يحتوي مساراً غير آمن')
+                if m.issym() or m.islnk() or m.isdev():
+                    raise ValueError('روابط وأجهزة الأرشيف غير مسموحة')
+            tf.extractall(dest, filter='data')
+    elif name.endswith('.7z'):
         if not py7zr:
-            raise RuntimeError("دعم 7Z غير مثبت. أضف py7zr إلى requirements.txt")
-        with py7zr.SevenZipFile(src, mode="r") as z:
-            z.extractall(path=dest)
-    elif name.endswith(".rar"):
+            raise ValueError('دعم 7Z غير مثبت')
+        with py7zr.SevenZipFile(archive, 'r') as z:
+            names = z.getnames()
+            if len(names) > 20000:
+                raise ValueError('الأرشيف يحتوي عناصر كثيرة جداً')
+            for n in names:
+                target = (dest / n).resolve()
+                if target != dest and dest not in target.parents:
+                    raise ValueError('الأرشيف يحتوي مساراً غير آمن')
+            z.extractall(dest)
+    elif name.endswith('.rar'):
         if not rarfile:
-            raise RuntimeError("دعم RAR غير مثبت.")
-        with rarfile.RarFile(src) as r:
-            for info in r.infolist():
+            raise ValueError('دعم RAR غير مثبت')
+        with rarfile.RarFile(archive) as rf:
+            for info in rf.infolist():
                 target = (dest / info.filename).resolve()
                 if target != dest and dest not in target.parents:
-                    raise ValueError("الأرشيف يحتوي مساراً غير آمن")
-            r.extractall(dest)
+                    raise ValueError('الأرشيف يحتوي مساراً غير آمن')
+            rf.extractall(dest)
     else:
-        raise ValueError("صيغة الأرشيف غير مدعومة")
-    return True
+        raise ValueError('صيغة غير مدعومة')
 
-def proc_reader(pid, proc):
-    try:
-        for line in iter(proc.stdout.readline, ""):
-            with process_lock:
-                item = processes.get(pid)
-                if item:
-                    item["log"] = (item.get("log", "") + line)[-120000:]
-        code = proc.wait()
-        with process_lock:
-            if pid in processes:
-                processes[pid]["status"] = "stopped" if code == 0 else "error"
-                processes[pid]["exit_code"] = code
-                processes[pid]["log"] += f"\\n[انتهت العملية: {code}]\\n"
-    except Exception as e:
-        with process_lock:
-            if pid in processes:
-                processes[pid]["log"] += f"\\n[خطأ: {e}]\\n"
-                processes[pid]["status"] = "error"
 
-PAGE = r"""
-<!doctype html><html lang="ar" dir="rtl"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#09090d"><title>XORE FILE MANAGER</title>
-<style>
-:root{--bg:#09090d;--panel:#111119;--panel2:#171722;--line:#292938;--red:#ff3158;--muted:#9696aa;--txt:#f5f5fa}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 85% 0,#29101d 0,transparent 32%),var(--bg);color:var(--txt);font-family:system-ui,-apple-system,Segoe UI,sans-serif}
-header{height:68px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 22px;background:#0b0b10eF;position:sticky;top:0;z-index:5;backdrop-filter:blur(14px)}
-.brand{font-weight:900;letter-spacing:1px}.brand b{color:var(--red)}.wrap{max-width:1500px;margin:auto;padding:22px}
-.toolbar,.panel,.stat{background:var(--panel);border:1px solid var(--line);border-radius:15px}
-.toolbar{padding:13px;display:flex;gap:9px;flex-wrap:wrap;margin-bottom:15px}
-button,.btn{background:var(--panel2);border:1px solid var(--line);color:var(--txt);padding:10px 13px;border-radius:10px;cursor:pointer;font-weight:650}
-button:hover,.btn:hover{border-color:var(--red);color:#fff}.primary{background:var(--red);border-color:var(--red);color:white}.danger{color:#ff718b}
-input,textarea,select{background:#09090f;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:11px;outline:none;min-width:0}
-input:focus,textarea:focus,select:focus{border-color:var(--red)}
-.search{flex:1;min-width:190px}.layout{display:grid;grid-template-columns:minmax(250px,340px) 1fr;gap:15px}
-.panel{padding:15px;min-height:350px}.panel h3{margin:0 0 13px;font-size:15px}.muted{color:var(--muted);font-size:12px}
-.file{display:flex;align-items:center;gap:9px;padding:10px;border-radius:9px;cursor:pointer;border:1px solid transparent;user-select:none}
-.file:hover,.file.active{background:#20151d;border-color:#542033}.file .fname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.file small{color:var(--muted)}.crumb{color:var(--muted);font-size:13px;margin-bottom:12px;word-break:break-all}
-.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:15px}.stat{padding:14px}.stat strong{font-size:21px;display:block}.stat span{font-size:12px;color:var(--muted)}
-.editor{width:100%;min-height:420px;resize:vertical;font:13px/1.7 ui-monospace,monospace;direction:ltr;text-align:left;white-space:pre;tab-size:4}
-#terminal{height:290px;overflow:auto;background:#050609;border:1px solid #242432;border-radius:10px;padding:12px;color:#b9f7c8;font:12px/1.6 ui-monospace,monospace;direction:ltr;text-align:left;white-space:pre-wrap}
-.row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.row input{flex:1}.hidden{display:none!important}
-.context{position:fixed;z-index:20;background:#171720;border:1px solid #444;border-radius:12px;padding:7px;min-width:190px;box-shadow:0 15px 45px #000a}
-.context button{display:block;width:100%;text-align:right;margin:2px 0;border:0}.modal{position:fixed;inset:0;background:#000b;display:grid;place-items:center;z-index:30;padding:15px}
-.dialog{width:min(620px,100%);max-height:90vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px}.dialog h2{margin-top:0}
-.login{max-width:390px;margin:13vh auto;padding:25px}.login input{width:100%;margin:10px 0}
-#toast{position:fixed;bottom:20px;left:20px;background:#222;padding:12px 16px;border-radius:10px;z-index:50;display:none}
-@media(max-width:800px){.wrap{padding:12px}.layout{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}.panel{min-height:180px}header{padding:0 13px}}
-</style></head><body>
-<header><div class="brand">XORE <b>FILE MANAGER</b></div><div><span class="muted">Developer Workspace</span> <button onclick="logout()">خروج</button></div></header>
-<div id="loginBox" class="login panel hidden"><h2>تسجيل الدخول</h2><p class="muted">ادخل كلمة مرور المدير للمتابعة</p><input id="password" type="password" placeholder="كلمة المرور"><button class="primary" style="width:100%" onclick="login()">دخول</button></div>
-<main id="app" class="wrap hidden">
-<div class="stats"><div class="stat"><strong id="fileCount">0</strong><span>العناصر الظاهرة</span></div><div class="stat"><strong id="currentPath">/</strong><span>المسار الحالي</span></div><div class="stat"><strong id="workspaceSize">—</strong><span>مساحة العمل</span></div></div>
-<div class="toolbar">
-<button class="primary" onclick="document.getElementById('upload').click()">＋ رفع ملفات</button><input id="upload" type="file" multiple hidden onchange="uploadFiles(this.files)">
-<button onclick="newItem('file')">＋ ملف جديد</button><button onclick="newItem('folder')">＋ مجلد جديد</button>
-<button onclick="document.getElementById('archive').click()">رفع أرشيف</button><input id="archive" type="file" accept=".zip,.rar,.7z,.tar,.gz,.tgz,.bz2,.xz" hidden onchange="uploadArchive(this.files[0])">
-<input id="search" class="search" placeholder="ابحث عن ملف أو كلمة داخل الملفات..." onkeydown="if(event.key==='Enter')searchAll()">
-<button onclick="searchAll()">بحث</button><button onclick="refresh()">تحديث</button><button onclick="downloadZip()">تنزيل ZIP</button>
-</div>
-<div class="layout">
-<section class="panel"><h3>📁 مستكشف الملفات</h3><div class="crumb" id="crumb">/</div><div id="files"></div></section>
-<section class="panel"><h3 id="editorTitle">📝 مساحة التحرير</h3><div id="editorEmpty" class="muted">اختر ملفاً لعرضه أو تعديله، أو اضغط مطولاً على مجلد لعرض خياراته.</div>
-<div id="editorArea" class="hidden"><div class="row"><button class="primary" onclick="saveFile()">حفظ التعديلات</button><button onclick="downloadCurrent()">تنزيل الملف</button><span class="muted" id="fileInfo"></span></div><textarea id="editor" class="editor" spellcheck="false"></textarea></div>
-<hr style="border-color:var(--line);margin:20px 0">
-<h3>⌨️ Terminal</h3><div id="terminal">XORE Terminal Ready.\nاختر مجلداً للتشغيل أو اكتب أمراً بالأسفل.</div>
-<div class="row"><input id="command" placeholder="اكتب أمراً... (مثال: python --version)" onkeydown="if(event.key==='Enter')sendCommand()"><button class="primary" onclick="sendCommand()">تنفيذ</button><button onclick="stopRun()">إيقاف</button></div>
-<div class="row"><button onclick="clearTerminal()">مسح الشاشة</button><button onclick="restartRun()">إعادة تشغيل آخر مشروع</button></div>
-</section></div>
-<div class="panel" style="margin-top:15px"><h3>🔎 نتائج البحث داخل المحتوى</h3><div id="results" class="muted">اكتب كلمة في مربع البحث واضغط بحث.</div></div>
-</main>
-<div id="context" class="context hidden"></div><div id="modal" class="modal hidden"><div class="dialog" id="dialog"></div></div><div id="toast"></div>
-<script>
-let cwd='',selected='',activeRun=null,lastRun=null,pollTimer=null,pressTimer=null,longPressed=false;
-const $=id=>document.getElementById(id);
-async function api(url,opts={}){let r=await fetch(url,opts);let d=await r.json().catch(()=>({error:'استجابة غير مفهومة'}));if(!r.ok)throw Error(d.error||'حدث خطأ');return d}
-function toast(t){$('toast').textContent=t;$('toast').style.display='block';setTimeout(()=>$('toast').style.display='none',2600)}
-function showModal(html){$('dialog').innerHTML=html;$('modal').classList.remove('hidden')}
-function closeModal(){$('modal').classList.add('hidden')}
-$('modal').addEventListener('click',e=>{if(e.target===$('modal'))closeModal()});
-async function boot(){try{await api('/api/me');$('loginBox').classList.add('hidden');$('app').classList.remove('hidden');refresh()}catch(e){$('loginBox').classList.remove('hidden')}}
-async function login(){try{await api('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('password').value})});boot()}catch(e){toast(e.message)}}
-async function logout(){await fetch('/api/logout',{method:'POST'});location.reload()}
-async function refresh(){let d=await api('/api/list?path='+encodeURIComponent(cwd));renderFiles(d.items);$('crumb').textContent='/'+cwd;$('currentPath').textContent=cwd||'/';$('fileCount').textContent=d.items.length;$('workspaceSize').textContent=d.total_size+' B'}
-function renderFiles(items){$('files').innerHTML='';if(cwd){let b=document.createElement('div');b.className='file';b.innerHTML='<span>⬅️</span><span class="fname">المجلد السابق</span>';b.onclick=()=>{cwd=cwd.split('/').slice(0,-1).join('/');refresh()};$('files').append(b)}
-items.forEach(it=>{let el=document.createElement('div');el.className='file'+(selected===it.path?' active':'');let ico=it.dir?'📁':icon(it.name);el.innerHTML=`<span>${ico}</span><span class="fname"></span><small>${it.dir?'مجلد':fmt(it.size)}</small>`;el.querySelector('.fname').textContent=it.name;
-el.onclick=()=>{if(it.dir){cwd=it.path;refresh()}else openFile(it.path)};
-el.addEventListener('contextmenu',e=>{e.preventDefault();showContext(e.clientX,e.clientY,it)});
-el.addEventListener('touchstart',()=>{longPressed=false;pressTimer=setTimeout(()=>{longPressed=true;showContext(innerWidth/2,innerHeight/2,it)},550)},{passive:true});
-el.addEventListener('touchend',()=>clearTimeout(pressTimer));el.addEventListener('touchmove',()=>clearTimeout(pressTimer));
-$('files').append(el)})}
-function icon(n){let x=n.split('.').pop().toLowerCase();return ({py:'🐍',js:'📜',html:'🌐',css:'🎨',json:'🧩',txt:'📄',md:'📘',yml:'⚙️',yaml:'⚙️',zip:'🗜️'})[x]||'📄'}
-function fmt(n){return n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB'}
-function showContext(x,y,it){let c=$('context');c.innerHTML='';c.classList.remove('hidden');c.style.left=Math.min(x,innerWidth-205)+'px';c.style.top=Math.min(y,innerHeight-260)+'px';
-let opts=it.dir?[['فتح المجلد',()=>{cwd=it.path;refresh()}],['▶ تشغيل المجلد',()=>runFolder(it.path)],['إعادة تسمية',()=>renameItem(it.path)],['نسخ المسار',()=>copyText(it.path)],['حذف المجلد',()=>deleteItem(it.path)]]:[['فتح / تعديل',()=>openFile(it.path)],['تنزيل',()=>downloadPath(it.path)],['إعادة تسمية',()=>renameItem(it.path)],['نسخ المسار',()=>copyText(it.path)],['حذف',()=>deleteItem(it.path)]];
-opts.forEach(([t,f])=>{let b=document.createElement('button');b.textContent=t;b.onclick=()=>{c.classList.add('hidden');f()};c.append(b)})}
-document.addEventListener('click',e=>{if(!$('context').contains(e.target))$('context').classList.add('hidden')});
-async function openFile(p){try{let d=await api('/api/file?path='+encodeURIComponent(p));selected=p;$('editor').value=d.content;$('editorTitle').textContent='📝 '+p;$('fileInfo').textContent=fmt(d.size);$('editorArea').classList.remove('hidden');$('editorEmpty').classList.add('hidden');refresh()}catch(e){toast(e.message)}}
-async function saveFile(){try{await api('/api/file',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:selected,content:$('editor').value})});toast('تم حفظ الملف');}catch(e){toast(e.message)}}
-async function newItem(type){let name=prompt(type==='file'?'اسم الملف':'اسم المجلد');if(!name)return;try{await api('/api/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:(cwd?cwd+'/':'')+name,type})});refresh()}catch(e){toast(e.message)}}
-async function renameItem(p){let n=prompt('الاسم الجديد',p.split('/').pop());if(!n)return;try{await api('/api/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:p,name:n})});refresh()}catch(e){toast(e.message)}}
-async function deleteItem(p){if(!confirm('متأكد من حذف '+p+' ؟'))return;try{await api('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:p})});if(selected===p){selected='';$('editorArea').classList.add('hidden');$('editorEmpty').classList.remove('hidden')}refresh()}catch(e){toast(e.message)}}
-async function uploadFiles(files){for(let f of files){let fd=new FormData();fd.append('file',f);fd.append('path',cwd);try{await api('/api/upload',{method:'POST',body:fd})}catch(e){toast(e.message)}}$('upload').value='';refresh();toast('اكتمل الرفع')}
-async function uploadArchive(f){if(!f)return;let fd=new FormData();fd.append('file',f);fd.append('path',cwd);try{let d=await api('/api/extract',{method:'POST',body:fd});toast('تم فك الضغط: '+d.message);refresh()}catch(e){toast(e.message)}$('archive').value=''}
-async function searchAll(){let q=$('search').value;if(!q)return;try{let d=await api('/api/search?q='+encodeURIComponent(q));$('results').innerHTML='';if(!d.results.length){$('results').textContent='لا توجد نتائج';return}d.results.forEach(r=>{let b=document.createElement('button');b.style.display='block';b.style.width='100%';b.style.textAlign='right';b.style.margin='5px 0';b.textContent=r.path+(r.line?' : سطر '+r.line:'');b.onclick=()=>r.dir?(cwd=r.path,refresh()):openFile(r.path);$('results').append(b)})}catch(e){toast(e.message)}}
-function downloadPath(p){location.href='/api/download?path='+encodeURIComponent(p)}
-function downloadCurrent(){if(selected)downloadPath(selected)}
-function downloadZip(){location.href='/api/download-zip'}
-function copyText(t){navigator.clipboard?.writeText(t);toast('تم نسخ المسار')}
-function runFolder(path){showModal(`<h2>▶ إعداد تشغيل المشروع</h2><p class="muted">المجلد: ${esc(path)}</p><label>ملف التشغيل</label><input id="entry" style="width:100%" placeholder="app.py" value="app.py"><label>ملف الاعتمادات</label><input id="req" style="width:100%" value="requirements.txt"><p class="muted">سيتم اكتشاف requirements.txt تلقائياً عند وجوده. يمكنك تغيير الاسم أو تركه فارغاً.</p><div class="row"><button class="primary" onclick="startProject('${encodeURIComponent(path)}')">تشغيل المشروع</button><button onclick="closeModal()">إلغاء</button></div>`)}
-function esc(s){return s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')}
-async function startProject(encoded){let path=decodeURIComponent(encoded),entry=$('entry').value,req=$('req').value;try{let d=await api('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,entry,requirements:req})});activeRun=d.id;lastRun={path,entry,requirements:req};$('terminal').textContent='[بدأ التشغيل]\\n';closeModal();startPolling();toast('بدأ تشغيل المشروع')}catch(e){toast(e.message)}}
-function startPolling(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(async()=>{if(!activeRun)return;try{let d=await api('/api/process?id='+activeRun);$('terminal').textContent=d.log;$('terminal').scrollTop=$('terminal').scrollHeight;if(['stopped','error'].includes(d.status)){clearInterval(pollTimer);pollTimer=null}}catch(e){}},1000)}
-async function sendCommand(){let command=$('command').value;if(!command.trim())return;$('command').value='';if(!activeRun){toast('شغّل مجلداً أولاً');return}try{await api('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:activeRun,command})})}catch(e){toast(e.message)}}
-async function stopRun(){if(!activeRun)return;try{await api('/api/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:activeRun})});toast('تم طلب إيقاف العملية')}catch(e){toast(e.message)}}
-async function restartRun(){if(lastRun)runFolder(lastRun.path);else toast('لا يوجد مشروع سابق')}
-function clearTerminal(){$('terminal').textContent=''}
-boot();
-</script></body></html>
-"""
+def valid_github_url(url):
+    parsed = urlparse(url)
+    if parsed.scheme != 'https' or parsed.hostname not in ('github.com', 'www.github.com'):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    return bool(re.match(r'^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$', parsed.path))
 
-@app.route("/")
-def index():
-    if session.get("ok"):
-        return render_template_string(PAGE)
+
+def project_folder(value):
+    p = safe_path(value)
+    if not p.is_dir() or p == WORKSPACE:
+        raise ValueError('المجلد غير موجود أو غير صالح')
+    return p
+
+
+@app.get('/')
+def home():
     return render_template_string(PAGE)
 
-@app.post("/api/login")
-def api_login():
-    if request.json.get("password", "") != ADMIN_PASSWORD:
-        return jsonify(error="كلمة المرور غير صحيحة"), 403
-    session["ok"] = True
+
+@app.post('/api/login')
+def login():
+    if not request.is_json or request.json.get('password') != ADMIN_PASSWORD:
+        return jsonify(error='كلمة المرور غير صحيحة'), 403
+    session['authenticated'] = True
     return jsonify(ok=True)
 
-@app.get("/api/me")
-@logged_in
-def api_me(): return jsonify(ok=True)
 
-@app.post("/api/logout")
-def api_logout():
+@app.get('/api/me')
+@require_login
+def me():
+    return jsonify(ok=True)
+
+
+@app.post('/api/logout')
+def logout():
     session.clear()
     return jsonify(ok=True)
 
-@app.get("/api/list")
-@logged_in
-def api_list():
-    p = safe_path(request.args.get("path", ""))
-    if not p.exists() or not p.is_dir(): return jsonify(error="المجلد غير موجود"), 404
-    total = sum(x.stat().st_size for x in ROOT.rglob("*") if x.is_file())
-    return jsonify(items=tree(p), total_size=total)
 
-@app.get("/api/file")
-@logged_in
-def api_file():
-    p = safe_path(request.args.get("path", ""))
-    if not p.is_file(): return jsonify(error="الملف غير موجود"), 404
-    if p.stat().st_size > 2_000_000: return jsonify(error="الملف أكبر من حد المحرر (2MB)"), 413
-    try: content = p.read_text(encoding="utf-8")
-    except UnicodeDecodeError: return jsonify(error="هذا ملف ثنائي ولا يمكن تحريره كنص")
-    return jsonify(content=content, size=p.stat().st_size)
-
-@app.put("/api/file")
-@logged_in
-def api_save():
-    d=request.json; p=safe_path(d.get("path",""))
-    if not p.is_file(): return jsonify(error="الملف غير موجود"),404
-    p.write_text(d.get("content",""),encoding="utf-8")
-    return jsonify(ok=True)
-
-@app.post("/api/create")
-@logged_in
-def api_create():
-    d=request.json; p=safe_path(d.get("path",""))
-    if p.exists(): return jsonify(error="الاسم مستخدم"),409
-    p.parent.mkdir(parents=True,exist_ok=True)
-    if d.get("type")=="folder": p.mkdir()
-    else: p.touch()
-    return jsonify(ok=True)
-
-@app.post("/api/rename")
-@logged_in
-def api_rename():
-    d=request.json; p=safe_path(d.get("path","")); name=secure_filename(d.get("name",""))
-    if not p.exists() or not name: return jsonify(error="بيانات غير صحيحة"),400
-    target=p.parent/name
-    if target.exists(): return jsonify(error="الاسم موجود"),409
-    p.rename(target); return jsonify(ok=True)
-
-@app.post("/api/delete")
-@logged_in
-def api_delete():
-    p=safe_path(request.json.get("path",""))
-    if p==ROOT or not p.exists(): return jsonify(error="المسار غير موجود"),404
-    shutil.rmtree(p) if p.is_dir() else p.unlink()
-    return jsonify(ok=True)
-
-@app.post("/api/upload")
-@logged_in
-def api_upload():
-    f=request.files.get("file")
-    if not f: return jsonify(error="لم يتم اختيار ملف"),400
-    folder=safe_path(request.form.get("path","")); folder.mkdir(parents=True,exist_ok=True)
-    name=secure_filename(f.filename)
-    if not name: return jsonify(error="اسم ملف غير صالح"),400
-    f.save(folder/name); return jsonify(ok=True)
-
-@app.post("/api/extract")
-@logged_in
-def api_extract():
-    f=request.files.get("file")
-    if not f: return jsonify(error="لم يتم اختيار أرشيف"),400
-    folder=safe_path(request.form.get("path","")); folder.mkdir(parents=True,exist_ok=True)
-    name=secure_filename(f.filename); temp=DATA_DIR/(uuid.uuid4().hex+"_"+name); f.save(temp)
-    dest=folder/Path(name).name.rsplit(".",1)[0]
+@app.get('/api/list')
+@require_login
+def list_files():
     try:
-        extract_archive(temp,dest)
-        return jsonify(ok=True,message=relpath(dest))
+        folder = safe_path(request.args.get('path', ''))
+        if not folder.is_dir():
+            return jsonify(error='المجلد غير موجود'), 404
+        items = []
+        for p in sorted(folder.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            if p.name == '.git' or p.name == '.venv':
+                continue
+            st = p.stat()
+            items.append({'name': p.name, 'path': rel_path(p), 'dir': p.is_dir(),
+                          'size': st.st_size if p.is_file() else 0, 'modified': int(st.st_mtime)})
+        return jsonify(items=items, path=clean_rel(request.args.get('path', '')),
+                       workspace_bytes=project_size(WORKSPACE), max_project_mb=MAX_PROJECT_MB)
     except Exception as e:
-        if dest.exists(): shutil.rmtree(dest,ignore_errors=True)
-        return jsonify(error=str(e)),400
-    finally: temp.unlink(missing_ok=True)
+        return jsonify(error=str(e)), 400
 
-@app.get("/api/search")
-@logged_in
-def api_search():
-    q=request.args.get("q","").strip().lower()
+
+@app.post('/api/upload')
+@require_login
+def upload():
+    f = request.files.get('file')
+    if not f:
+        return jsonify(error='اختر ملفاً أولاً'), 400
+    try:
+        folder = safe_path(request.form.get('path', ''))
+        folder.mkdir(parents=True, exist_ok=True)
+        name = secure_filename(f.filename or '')
+        if not name:
+            return jsonify(error='اسم الملف غير صالح'), 400
+        target = folder / name
+        if target.exists():
+            return jsonify(error='يوجد ملف بالاسم نفسه'), 409
+        tmp = target.with_name(target.name + '.uploading')
+        f.save(tmp)
+        ensure_project_budget(WORKSPACE)
+        tmp.replace(target)
+        return jsonify(ok=True, path=rel_path(target))
+    except Exception as e:
+        try:
+            if 'tmp' in locals(): tmp.unlink(missing_ok=True)
+        except Exception: pass
+        return jsonify(error=str(e)), 400
+
+
+@app.post('/api/extract')
+@require_login
+def extract():
+    f = request.files.get('file')
+    if not f:
+        return jsonify(error='اختر أرشيفاً'), 400
+    temp = DATA_DIR / (uuid.uuid4().hex + '_' + secure_filename(f.filename or 'archive'))
+    try:
+        folder = safe_path(request.form.get('path', ''))
+        folder.mkdir(parents=True, exist_ok=True)
+        f.save(temp)
+        dest_name = secure_filename(Path(f.filename).stem) or 'extracted'
+        dest = folder / dest_name
+        if dest.exists():
+            return jsonify(error='مجلد الاستخراج موجود مسبقاً'), 409
+        safe_extract(temp, dest)
+        ensure_project_budget(WORKSPACE)
+        return jsonify(ok=True, path=rel_path(dest))
+    except Exception as e:
+        if 'dest' in locals() and dest.exists(): shutil.rmtree(dest, ignore_errors=True)
+        return jsonify(error=str(e)), 400
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+@app.post('/api/clone')
+@require_login
+def clone_repo():
+    d = request.get_json(silent=True) or {}
+    url, branch = str(d.get('url', '')).strip(), str(d.get('branch', '')).strip()
+    name = secure_filename(d.get('name') or Path(urlparse(url).path).stem.replace('.git', ''))
+    if not valid_github_url(url):
+        return jsonify(error='استخدم رابط مستودع GitHub عام بصيغة HTTPS صحيحة'), 400
+    if not name or name in ('.', '..'):
+        return jsonify(error='اسم المشروع غير صالح'), 400
+    if branch and not re.fullmatch(r'[A-Za-z0-9._/-]{1,120}', branch):
+        return jsonify(error='اسم الفرع غير صالح'), 400
+    dest = safe_path(name)
+    if dest.exists(): return jsonify(error='يوجد مشروع بهذا الاسم مسبقاً'), 409
+    try:
+        args = ['git', 'clone', '--depth', '1', '--single-branch']
+        if branch: args += ['--branch', branch]
+        args += [url, str(dest)]
+        result = subprocess.run(args, cwd=str(WORKSPACE), capture_output=True, text=True, timeout=240)
+        if result.returncode:
+            shutil.rmtree(dest, ignore_errors=True)
+            return jsonify(error=(result.stderr or result.stdout)[-5000:] or 'فشل الاستنساخ'), 400
+        if project_size(WORKSPACE) > MAX_PROJECT_MB * 1024 * 1024:
+            shutil.rmtree(dest, ignore_errors=True)
+            return jsonify(error=f'مساحة المشاريع تجاوزت الحد المحدد ({MAX_PROJECT_MB}MB)'), 413
+        return jsonify(ok=True, path=rel_path(dest), message='تم استيراد المستودع')
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(dest, ignore_errors=True)
+        return jsonify(error='انتهت مهلة استيراد GitHub'), 408
+    except Exception as e:
+        shutil.rmtree(dest, ignore_errors=True)
+        return jsonify(error=str(e)), 400
+
+
+@app.post('/api/git-pull')
+@require_login
+def git_pull():
+    try:
+        folder = project_folder((request.get_json(silent=True) or {}).get('path', ''))
+        if not (folder / '.git').exists(): return jsonify(error='هذا المجلد ليس مستودع Git'), 400
+        r = subprocess.run(['git', 'pull', '--ff-only'], cwd=str(folder), capture_output=True, text=True, timeout=120)
+        if r.returncode: return jsonify(error=(r.stderr or r.stdout)[-4000:]), 400
+        return jsonify(ok=True, output=r.stdout[-4000:])
+    except Exception as e: return jsonify(error=str(e)), 400
+
+
+@app.get('/api/file')
+@require_login
+def read_file():
+    try:
+        p = safe_path(request.args.get('path', ''))
+        if not p.is_file(): return jsonify(error='الملف غير موجود'), 404
+        if p.is_symlink() or p.stat().st_size > MAX_FILE_EDIT_MB * 1024 * 1024:
+            return jsonify(error=f'الملف كبير أو غير آمن للتحرير (الحد {MAX_FILE_EDIT_MB}MB)'), 413
+        try: content = p.read_text(encoding='utf-8')
+        except UnicodeDecodeError: return jsonify(error='ملف ثنائي لا يمكن تحريره كنص'), 415
+        return jsonify(path=rel_path(p), content=content, size=p.stat().st_size)
+    except Exception as e: return jsonify(error=str(e)), 400
+
+
+@app.put('/api/file')
+@require_login
+def write_file():
+    d = request.get_json(silent=True) or {}
+    try:
+        p = safe_path(d.get('path', ''))
+        if not p.is_file() or p.is_symlink(): return jsonify(error='الملف غير موجود'), 404
+        content = d.get('content', '')
+        if not isinstance(content, str): return jsonify(error='محتوى غير صالح'), 400
+        raw = content.encode('utf-8')
+        if len(raw) > MAX_FILE_EDIT_MB * 1024 * 1024: return jsonify(error='المحتوى أكبر من حد المحرر'), 413
+        temp = p.with_name(p.name + '.saving')
+        temp.write_bytes(raw); temp.replace(p)
+        return jsonify(ok=True)
+    except Exception as e: return jsonify(error=str(e)), 400
+
+
+@app.post('/api/create')
+@require_login
+def create_item():
+    d = request.get_json(silent=True) or {}
+    try:
+        p = safe_path(d.get('path', ''))
+        if p.exists(): return jsonify(error='الاسم موجود مسبقاً'), 409
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if d.get('type') == 'folder': p.mkdir()
+        else: p.touch()
+        return jsonify(ok=True)
+    except Exception as e: return jsonify(error=str(e)), 400
+
+
+@app.post('/api/rename')
+@require_login
+def rename_item():
+    d = request.get_json(silent=True) or {}
+    try:
+        p = safe_path(d.get('path', ''))
+        name = secure_filename(d.get('name', ''))
+        if not p.exists() or not name: return jsonify(error='بيانات غير صحيحة'), 400
+        target = p.parent / name
+        if target.exists(): return jsonify(error='الاسم مستخدم'), 409
+        p.rename(target); return jsonify(ok=True)
+    except Exception as e: return jsonify(error=str(e)), 400
+
+
+@app.post('/api/delete')
+@require_login
+def delete_item():
+    try:
+        p = safe_path((request.get_json(silent=True) or {}).get('path', ''))
+        if p == WORKSPACE or not p.exists(): return jsonify(error='المسار غير موجود'), 404
+        shutil.rmtree(p) if p.is_dir() else p.unlink()
+        return jsonify(ok=True)
+    except Exception as e: return jsonify(error=str(e)), 400
+
+
+@app.get('/api/download')
+@require_login
+def download_file():
+    try:
+        p = safe_path(request.args.get('path', ''))
+        if not p.is_file(): return jsonify(error='الملف غير موجود'), 404
+        return send_file(p, as_attachment=True, download_name=p.name)
+    except Exception as e: return jsonify(error=str(e)), 400
+
+
+@app.get('/api/download-zip')
+@require_login
+def download_zip():
+    fd, archive_path = tempfile.mkstemp(prefix='xore-export-', suffix='.zip', dir=str(DATA_DIR))
+    os.close(fd)
+    with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as z:
+        for p in WORKSPACE.rglob('*'):
+            if p.is_file() and '.git' not in p.parts and '.venv' not in p.parts:
+                z.write(p, rel_path(p))
+    response = send_file(archive_path, as_attachment=True, download_name='xore-workspace.zip', mimetype='application/zip')
+    response.call_on_close(lambda: os.path.exists(archive_path) and os.unlink(archive_path))
+    return response
+
+
+@app.get('/api/search')
+@require_login
+def search():
+    q = request.args.get('q', '').strip().lower()
     if not q: return jsonify(results=[])
-    results=[]
-    for p in ROOT.rglob("*"):
-        if len(results)>=250: break
-        if q in p.name.lower(): results.append({"path":relpath(p),"dir":p.is_dir()})
-        elif p.is_file() and p.stat().st_size<1_000_000:
+    results = []
+    for p in WORKSPACE.rglob('*'):
+        if len(results) >= 300: break
+        if '.git' in p.parts or '.venv' in p.parts: continue
+        if q in p.name.lower(): results.append({'path': rel_path(p), 'line': None, 'kind': 'name'})
+        elif p.is_file() and p.stat().st_size <= 1_000_000:
             try:
-                for i,line in enumerate(p.read_text(encoding="utf-8").splitlines(),1):
-                    if q in line.lower():
-                        results.append({"path":relpath(p),"line":i}); break
-            except Exception: pass
+                with p.open('r', encoding='utf-8', errors='ignore') as f:
+                    for i, line in enumerate(f, 1):
+                        if q in line.lower():
+                            results.append({'path': rel_path(p), 'line': i, 'kind': 'content'}); break
+            except OSError: pass
     return jsonify(results=results)
 
-@app.get("/api/download")
-@logged_in
-def api_download():
-    p=safe_path(request.args.get("path",""))
-    if not p.is_file(): return jsonify(error="الملف غير موجود"),404
-    return send_file(p,as_attachment=True,download_name=p.name)
 
-@app.get("/api/download-zip")
-@logged_in
-def api_download_zip():
-    mem=io.BytesIO()
-    with zipfile.ZipFile(mem,"w",zipfile.ZIP_DEFLATED) as z:
-        for p in ROOT.rglob("*"):
-            if p.is_file(): z.write(p,relpath(p))
-    mem.seek(0)
-    return send_file(mem,as_attachment=True,download_name="xore-workspace.zip",mimetype="application/zip")
-
-@app.post("/api/run")
-@logged_in
-def api_run():
-    d=request.json; folder=safe_path(d.get("path","")); entry=d.get("entry","").strip()
-    req=d.get("requirements","").strip()
-    if not folder.is_dir() or not entry: return jsonify(error="حدد مجلداً وملف تشغيل"),400
-    entry_path=safe_path(str(Path(relpath(folder))/entry))
-    if not entry_path.is_file(): return jsonify(error="ملف التشغيل غير موجود داخل المجلد"),404
-    if req:
-        req_path=safe_path(str(Path(relpath(folder))/req))
-        if req == "requirements.txt" and not req_path.is_file():
-            req = ""
-        elif not req_path.is_file():
-            return jsonify(error="ملف الاعتمادات غير موجود"),404
-    # Only one managed process per app instance to avoid uncontrolled resource use.
-    with process_lock:
-        for old in processes.values():
-            if old["status"]=="running":
-                try: old["proc"].terminate()
-                except Exception: pass
-        pid=uuid.uuid4().hex[:10]
-        log=f"$ python {entry}\\n"
-        try:
-            if req:
-                install=subprocess.run(["python","-m","pip","install","-r",str(req_path)],cwd=str(folder),capture_output=True,text=True,timeout=300)
-                log += install.stdout[-20000:] + install.stderr[-20000:]
-                if install.returncode:
-                    processes[pid]={"status":"error","log":log+"\\n[فشل تثبيت الاعتمادات]","exit_code":install.returncode}
-                    return jsonify(id=pid,warning="فشل تثبيت الاعتمادات")
-            proc=subprocess.Popen(["python","-u",str(entry_path)],cwd=str(folder),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,stdin=subprocess.PIPE,text=True,bufsize=1)
-            processes[pid]={"proc":proc,"status":"running","log":log,"cwd":str(folder)}
-            threading.Thread(target=proc_reader,args=(pid,proc),daemon=True).start()
-        except Exception as e: return jsonify(error=str(e)),500
-    return jsonify(id=pid)
-
-@app.get("/api/process")
-@logged_in
-def api_process():
-    pid=request.args.get("id")
-    with process_lock:
-        p=processes.get(pid)
-        if not p:return jsonify(error="العملية غير موجودة"),404
-        return jsonify(log=p.get("log",""),status=p["status"],exit_code=p.get("exit_code"))
-
-@app.post("/api/command")
-@logged_in
-def api_command():
-    d=request.json; pid=d.get("id"); command=d.get("command","")
-    if not command.strip():return jsonify(error="اكتب أمراً"),400
-    with process_lock:
-        p=processes.get(pid)
-        if not p or p["status"]!="running":return jsonify(error="لا توجد عملية نشطة"),400
-        cwd=p["cwd"]
+@app.post('/api/run')
+@require_login
+def run_project():
+    d = request.get_json(silent=True) or {}
     try:
-        result=subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, timeout=60)
-        output="\n$ "+command+"\n"+(result.stdout or "")+(result.stderr or "")
-        if not output.endswith("\n"): output+="\n"
-        with process_lock:
-            if pid in processes: processes[pid]["log"] += output[-30000:]
-        return jsonify(ok=True, output=output)
-    except subprocess.TimeoutExpired:
-        return jsonify(error="انتهت مهلة الأمر (60 ثانية)"),408
+        folder = project_folder(d.get('path', ''))
+        entry = clean_rel(d.get('entry', ''))
+        if not entry: return jsonify(error='حدد ملف التشغيل'), 400
+        entry_path = safe_path((Path(rel_path(folder)) / entry).as_posix())
+        if not entry_path.is_file() or entry_path.is_symlink(): return jsonify(error='ملف التشغيل غير موجود'), 404
+        ensure_project_budget(folder)
+        with LOCK:
+            current = active_jobs()
+            if len(current) >= MAX_ACTIVE_JOBS:
+                return jsonify(error=f'حد العمليات النشطة هو {MAX_ACTIVE_JOBS}. أوقف عملية أو انتظر انتهاءها.'), 429
+        req_name = clean_rel(d.get('requirements', 'requirements.txt'))
+        venv = folder / '.venv'
+        log_header = f'\n[XORE] بدء تشغيل {entry}\n[XORE] حد الذاكرة للعملية: {JOB_MEMORY_MB}MB | CPU: {JOB_CPU_SECONDS}s\n'
+        if req_name:
+            req_path = safe_path((Path(rel_path(folder)) / req_name).as_posix())
+            if req_path.is_file():
+                if not (venv / 'bin' / 'python').exists():
+                    append = run_capture(['python', '-m', 'venv', str(venv)], folder, 90)
+                    if append.returncode: return jsonify(error='فشل إنشاء بيئة Python: '+(append.stderr or '')[-2000:]), 400
+                pip = venv / 'bin' / 'python'
+                install = run_capture([str(pip), '-m', 'pip', 'install', '--disable-pip-version-check', '-r', str(req_path)], folder, INSTALL_TIMEOUT)
+                log_header += (install.stdout or '')[-12000:] + (install.stderr or '')[-12000:]
+                if install.returncode:
+                    return jsonify(error='فشل تثبيت الاعتمادات. راجع سجل التثبيت.', install_log=log_header[-10000:]), 400
+            elif req_name != 'requirements.txt':
+                return jsonify(error='ملف الاعتمادات المحدد غير موجود'), 404
+        python_bin = str(venv / 'bin' / 'python') if (venv / 'bin' / 'python').exists() else 'python'
+        job_id = uuid.uuid4().hex[:12]
+        command, preexec = limited_command([python_bin, '-u', str(entry_path)])
+        proc = subprocess.Popen(command, cwd=str(folder), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                start_new_session=True, preexec_fn=preexec)
+        with db() as con:
+            con.execute('INSERT INTO jobs(id,project,entry,status,created,updated,log,pid) VALUES(?,?,?,?,?,?,?,?)',
+                        (job_id, rel_path(folder), entry, 'running', time.time(), time.time(), log_header, proc.pid))
+        with LOCK: PROCESSES[job_id] = proc
+        started_at = time.time()
+        threading.Thread(target=reader, args=(job_id, proc, started_at), daemon=True).start()
+        threading.Thread(target=wall_watchdog, args=(job_id, proc, started_at), daemon=True).start()
+        return jsonify(ok=True, id=job_id, log=log_header)
     except Exception as e:
-        return jsonify(error=str(e)),400
+        return jsonify(error=str(e)), 400
 
-@app.post("/api/stop")
-@logged_in
-def api_stop():
-    pid=request.json.get("id")
-    with process_lock:
-        p=processes.get(pid)
-        if not p:return jsonify(error="العملية غير موجودة"),404
-        try:p["proc"].terminate()
-        except Exception:pass
-        p["status"]="stopped"
+
+@app.get('/api/jobs')
+@require_login
+def jobs():
+    with db() as con:
+        rows = con.execute('SELECT id,project,entry,status,created,updated,exit_code FROM jobs ORDER BY created DESC LIMIT 50').fetchall()
+    return jsonify(jobs=[dict(r) for r in rows])
+
+
+@app.get('/api/job')
+@require_login
+def job_detail():
+    jid = request.args.get('id', '')
+    with db() as con: row = con.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+    if not row: return jsonify(error='العملية غير موجودة'), 404
+    return jsonify(id=row['id'], project=row['project'], entry=row['entry'], status=row['status'],
+                   log=row['log'], exit_code=row['exit_code'])
+
+
+@app.post('/api/command')
+@require_login
+def terminal_command():
+    d = request.get_json(silent=True) or {}
+    jid, command = d.get('id', ''), str(d.get('command', '')).strip()
+    if not command: return jsonify(error='اكتب أمراً'), 400
+    with db() as con: row = con.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+    if not row: return jsonify(error='العملية غير موجودة'), 404
+    if row['status'] != 'running': return jsonify(error='شغّل المشروع أولاً لتنفيذ أوامر مرتبطة به'), 400
+    cwd = safe_path(row['project'])
+    try:
+        result = run_capture(['/bin/sh', '-lc', command], cwd, COMMAND_TIMEOUT)
+        output = '\n$ ' + command + '\n' + (result.stdout or '') + (result.stderr or '')
+        if not output.endswith('\n'): output += '\n'
+        append_log(jid, output[-20000:])
+        return jsonify(ok=True, returncode=result.returncode, output=output)
+    except subprocess.TimeoutExpired:
+        append_log(jid, f'\n[XORE] انتهت مهلة الأمر بعد {COMMAND_TIMEOUT} ثانية.\n')
+        return jsonify(error=f'انتهت مهلة الأمر ({COMMAND_TIMEOUT} ثانية)'), 408
+    except Exception as e: return jsonify(error=str(e)), 400
+
+
+@app.post('/api/stop')
+@require_login
+def stop_job():
+    jid = (request.get_json(silent=True) or {}).get('id', '')
+    with LOCK: proc = PROCESSES.get(jid)
+    if not proc: return jsonify(error='العملية غير موجودة في هذه النسخة من الخدمة أو توقفت'), 404
+    try: os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        try: proc.terminate()
+        except Exception: pass
+    set_job(jid, status='stopped', pid=None)
+    append_log(jid, '\n[XORE] طلب إيقاف العملية.\n')
     return jsonify(ok=True)
 
-@app.errorhandler(413)
-def too_large(e): return jsonify(error=f"حجم الرفع يتجاوز {MAX_UPLOAD_MB}MB"),413
 
-if __name__ == "__main__":
-    app.run(host="0.0.0.0",port=int(os.environ.get("PORT",5000)))
+@app.get('/api/health')
+def health():
+    # Minimal health check; do not expose private workspace or secrets.
+    return jsonify(ok=True)
+
+
+@app.errorhandler(413)
+def too_large(_):
+    return jsonify(error=f'حجم الملف أكبر من الحد المسموح للرفع ({MAX_UPLOAD_MB}MB)'), 413
+
+
+PAGE = r'''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#09090e"><title>XORE FILE MANAGER</title>
+<style>
+:root{--bg:#09090e;--panel:#11111a;--panel2:#181823;--line:#2b2b3a;--red:#ff3158;--txt:#f5f5fa;--muted:#9999ad;--green:#60e6a4}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 80% -15%,#421326 0,transparent 42%),var(--bg);color:var(--txt);font-family:system-ui,-apple-system,Segoe UI,sans-serif}header{height:68px;display:flex;align-items:center;justify-content:space-between;padding:0 22px;border-bottom:1px solid var(--line);background:#0b0b11ed;position:sticky;top:0;z-index:10;backdrop-filter:blur(16px)}.brand{font-weight:950;letter-spacing:1px}.brand b{color:var(--red)}.wrap{max-width:1600px;margin:auto;padding:20px}.panel,.stat,.toolbar{background:var(--panel);border:1px solid var(--line);border-radius:15px}.toolbar{padding:12px;display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}button,.btn{border:1px solid var(--line);background:var(--panel2);color:var(--txt);padding:10px 13px;border-radius:10px;cursor:pointer;font-weight:650}button:hover{border-color:var(--red)}.primary{background:var(--red);border-color:var(--red);color:white}.danger{color:#ff8498}input,textarea,select{background:#09090f;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:11px;outline:none;min-width:0}input:focus,textarea:focus{border-color:var(--red)}.search{flex:1;min-width:180px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}.stat{padding:13px}.stat strong{font-size:20px;display:block}.stat span,.muted{color:var(--muted);font-size:12px}.layout{display:grid;grid-template-columns:minmax(240px,340px) minmax(0,1fr);gap:14px}.panel{padding:15px;min-width:0}.panel h3{font-size:15px;margin:0 0 12px}.file{display:flex;align-items:center;gap:9px;padding:10px;border-radius:9px;border:1px solid transparent;user-select:none;cursor:pointer}.file:hover,.file.active{background:#24141e;border-color:#63223a}.fname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.file small{color:var(--muted)}.crumb{font-size:12px;color:var(--muted);margin-bottom:10px;word-break:break-all}.editor{width:100%;min-height:380px;resize:vertical;direction:ltr;text-align:left;white-space:pre;tab-size:4;font:13px/1.65 ui-monospace,monospace}.row{display:flex;gap:8px;flex-wrap:wrap;margin:9px 0}.row input{flex:1}.hidden{display:none!important}#terminal{height:280px;overflow:auto;background:#050609;border:1px solid #292938;border-radius:10px;padding:12px;color:#b9f7c8;font:12px/1.6 ui-monospace,monospace;direction:ltr;text-align:left;white-space:pre-wrap}.context{position:fixed;z-index:30;min-width:190px;background:#191923;border:1px solid #555;border-radius:12px;padding:7px;box-shadow:0 15px 50px #000b}.context button{display:block;width:100%;text-align:right;border:0;margin:2px 0}.modal{position:fixed;inset:0;background:#000b;z-index:40;display:grid;place-items:center;padding:14px}.dialog{width:min(620px,100%);max-height:90vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px}.dialog h2{margin:0 0 12px}.dialog label{display:block;margin:12px 0 5px}.dialog input{width:100%}.login{max-width:390px;margin:13vh auto;padding:24px}.login input{width:100%;margin:9px 0}#toast{position:fixed;bottom:18px;left:18px;background:#252530;padding:12px 16px;border-radius:10px;z-index:60;display:none;max-width:90vw}.pill{font-size:11px;color:var(--green);border:1px solid #23553d;padding:4px 8px;border-radius:20px}.section-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.job{padding:9px;border:1px solid var(--line);border-radius:9px;margin:6px 0;cursor:pointer}.job:hover{border-color:var(--red)}@media(max-width:850px){.wrap{padding:11px}.layout{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}header{padding:0 12px}.panel{padding:12px}}@media(max-width:430px){.stats{grid-template-columns:1fr 1fr}.stats .stat:last-child{grid-column:span 2}}
+</style></head><body><header><div class="brand">XORE <b>FILE MANAGER</b></div><div><span class="pill">PRIVATE WORKSPACE</span> <button onclick="logout()">خروج</button></div></header>
+<div id="loginBox" class="login panel hidden"><h2>تسجيل الدخول</h2><p class="muted">مساحة عمل خاصة بالمدير</p><input id="password" type="password" placeholder="كلمة مرور المدير"><button class="primary" style="width:100%" onclick="login()">دخول</button></div>
+<main id="app" class="wrap hidden"><div class="stats"><div class="stat"><strong id="count">0</strong><span>العناصر في المجلد</span></div><div class="stat"><strong id="pathLabel">/</strong><span>المسار الحالي</span></div><div class="stat"><strong id="usage">—</strong><span>حجم مساحة العمل</span></div></div>
+<div class="toolbar"><button class="primary" onclick="$('upload').click()">＋ رفع ملفات</button><input id="upload" type="file" multiple hidden onchange="uploadFiles(this.files)"><button onclick="$('archive').click()">رفع وفك أرشيف</button><input id="archive" type="file" accept=".zip,.rar,.7z,.tar,.gz,.tgz,.bz2,.xz" hidden onchange="uploadArchive(this.files[0])"><button onclick="newItem('file')">＋ ملف</button><button onclick="newItem('folder')">＋ مجلد</button><button onclick="showGit()">⇩ استيراد GitHub</button><input id="search" class="search" placeholder="بحث بالاسم أو داخل المحتوى" onkeydown="if(event.key==='Enter')searchAll()"><button onclick="searchAll()">بحث</button><button onclick="refresh()">تحديث</button><button onclick="location.href='/api/download-zip'">تنزيل ZIP</button></div>
+<div class="layout"><section class="panel"><div class="section-title"><h3>📁 مستكشف الملفات</h3><button onclick="gitPull()">تحديث Git</button></div><div class="crumb" id="crumb">/</div><div id="files"></div><hr style="border-color:var(--line);margin:16px 0"><h3>عمليات التشغيل السابقة</h3><div id="jobs" class="muted">تحميل...</div></section>
+<section class="panel"><h3 id="editorTitle">📝 محرر الملفات</h3><div id="empty" class="muted">اختر ملفاً لفتحه أو مجلداً لعرض محتوياته. اضغط مطولاً على عنصر لعرض خياراته.</div><div id="editorArea" class="hidden"><div class="row"><button class="primary" onclick="saveFile()">حفظ</button><button onclick="downloadCurrent()">تنزيل</button><span class="muted" id="fileInfo"></span></div><textarea id="editor" class="editor" spellcheck="false"></textarea></div><hr style="border-color:var(--line);margin:18px 0"><div class="section-title"><h3>⌨️ Terminal & Logs</h3><span id="jobStatus" class="pill">لا توجد عملية</span></div><div id="terminal">XORE Terminal Ready.\nيمكنك استيراد مستودع أو اختيار مجلد ثم تشغيله.</div><div class="row"><input id="command" placeholder="أمر shell (للأدمن فقط)" onkeydown="if(event.key==='Enter')sendCommand()"><button class="primary" onclick="sendCommand()">تنفيذ</button><button class="danger" onclick="stopRun()">إيقاف</button><button onclick="clearTerminal()">مسح العرض</button></div><div class="row"><button onclick="loadJobs()">تحديث السجل</button><button onclick="restartLast()">إعداد إعادة التشغيل</button></div></section></div>
+<div class="panel" style="margin-top:14px"><h3>🔎 نتائج البحث</h3><div id="results" class="muted">ابحث عن اسم ملف أو كلمة داخل محتوى الملفات.</div></div><p class="muted">ملاحظة: السجلات محفوظة في SQLite على القرص الدائم. عند إعادة تشغيل Render تبقى السجلات، لكن العمليات الحية نفسها لا يمكن ضمان استمرارها.</p></main>
+<div id="context" class="context hidden"></div><div id="modal" class="modal hidden"><div id="dialog" class="dialog"></div></div><div id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);let cwd='',selected='',activeJob='',lastConfig=null,poll=null,pressTimer=null,longDone=false;
+async function api(url,opt={}){let r=await fetch(url,opt);let d=await r.json().catch(()=>({error:'استجابة غير مفهومة'}));if(!r.ok)throw Error(d.error||'حدث خطأ');return d}function toast(t){$('toast').textContent=t;$('toast').style.display='block';setTimeout(()=>$('toast').style.display='none',3000)}function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function modal(h){$('dialog').innerHTML=h;$('modal').classList.remove('hidden')}function closeModal(){$('modal').classList.add('hidden')}$('modal').onclick=e=>{if(e.target===$('modal'))closeModal()};
+async function boot(){try{await api('/api/me');$('loginBox').classList.add('hidden');$('app').classList.remove('hidden');await refresh();await loadJobs()}catch(e){$('loginBox').classList.remove('hidden')}}async function login(){try{await api('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('password').value})});boot()}catch(e){toast(e.message)}}async function logout(){await fetch('/api/logout',{method:'POST'});location.reload()}
+async function refresh(){try{let d=await api('/api/list?path='+encodeURIComponent(cwd));$('count').textContent=d.items.length;$('pathLabel').textContent=cwd||'/';$('usage').textContent=(d.workspace_bytes/1048576).toFixed(1)+' MB';$('crumb').textContent='/'+cwd;render(d.items)}catch(e){toast(e.message)}}function icon(n){let ext=n.split('.').pop().toLowerCase();return ({py:'🐍',js:'📜',html:'🌐',css:'🎨',json:'🧩',txt:'📄',md:'📘',zip:'🗜️',yml:'⚙️',yaml:'⚙️'})[ext]||'📄'}function size(n){return n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB'}
+function render(items){$('files').innerHTML='';if(cwd){let up=document.createElement('div');up.className='file';up.innerHTML='<span>⬅️</span><span class="fname">المجلد السابق</span>';up.onclick=()=>{cwd=cwd.split('/').slice(0,-1).join('/');refresh()};$('files').append(up)}items.forEach(it=>{let el=document.createElement('div');el.className='file'+(selected===it.path?' active':'');el.innerHTML=`<span>${it.dir?'📁':icon(it.name)}</span><span class="fname"></span><small>${it.dir?'مجلد':size(it.size)}</small>`;el.querySelector('.fname').textContent=it.name;el.onclick=()=>{if(longDone){longDone=false;return}if(it.dir){cwd=it.path;refresh()}else openFile(it.path)};el.oncontextmenu=e=>{e.preventDefault();showContext(e.clientX,e.clientY,it)};el.addEventListener('touchstart',()=>{longDone=false;pressTimer=setTimeout(()=>{longDone=true;showContext(innerWidth/2,innerHeight/2,it)},550)},{passive:true});el.addEventListener('touchend',()=>clearTimeout(pressTimer));el.addEventListener('touchmove',()=>clearTimeout(pressTimer));$('files').append(el)})}
+function showContext(x,y,it){let c=$('context');c.innerHTML='';c.classList.remove('hidden');c.style.left=Math.max(8,Math.min(x,innerWidth-205))+'px';c.style.top=Math.max(8,Math.min(y,innerHeight-300))+'px';let opts=[['نسخ الاسم',()=>copy(it.name)],['نسخ المسار',()=>copy(it.path)],['إعادة تسمية',()=>renameItem(it.path)],['حذف',()=>deleteItem(it.path)]];if(it.dir)opts.unshift(['فتح المجلد',()=>{cwd=it.path;refresh()}],['▶ تشغيل المجلد',()=>runFolder(it.path)]);else opts.unshift(['فتح / تعديل',()=>openFile(it.path)],['تنزيل',()=>download(it.path)]);opts.forEach(([label,fn])=>{let b=document.createElement('button');b.textContent=label;b.onclick=()=>{c.classList.add('hidden');fn()};c.append(b)})}document.addEventListener('click',e=>{if(!$('context').contains(e.target))$('context').classList.add('hidden')});async function copy(t){try{await navigator.clipboard.writeText(t);toast('تم النسخ: '+t)}catch(e){toast('تعذر النسخ؛ تحقق من صلاحية المتصفح')}}
+async function openFile(p){try{let d=await api('/api/file?path='+encodeURIComponent(p));selected=p;$('editor').value=d.content;$('editorTitle').textContent='📝 '+p;$('fileInfo').textContent=size(d.size);$('editorArea').classList.remove('hidden');$('empty').classList.add('hidden');refresh()}catch(e){toast(e.message)}}async function saveFile(){try{await api('/api/file',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:selected,content:$('editor').value})});toast('تم حفظ الملف')}catch(e){toast(e.message)}}async function newItem(type){let n=prompt(type==='file'?'اسم الملف':'اسم المجلد');if(!n)return;try{await api('/api/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:(cwd?cwd+'/':'')+n,type})});refresh()}catch(e){toast(e.message)}}async function renameItem(p){let n=prompt('الاسم الجديد',p.split('/').pop());if(!n)return;try{await api('/api/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:p,name:n})});refresh()}catch(e){toast(e.message)}}async function deleteItem(p){if(!confirm('حذف '+p+' نهائياً؟'))return;try{await api('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:p})});if(selected===p){selected='';$('editorArea').classList.add('hidden');$('empty').classList.remove('hidden')}refresh()}catch(e){toast(e.message)}}
+async function uploadFiles(files){for(let f of files){let fd=new FormData();fd.append('file',f);fd.append('path',cwd);try{await api('/api/upload',{method:'POST',body:fd})}catch(e){toast(e.message)}}$('upload').value='';refresh();toast('اكتمل رفع الملفات')}async function uploadArchive(f){if(!f)return;let fd=new FormData();fd.append('file',f);fd.append('path',cwd);try{let d=await api('/api/extract',{method:'POST',body:fd});toast('تم الاستخراج: '+d.path);refresh()}catch(e){toast(e.message)}$('archive').value=''}
+function showGit(){modal(`<h2>استيراد مشروع من GitHub</h2><label>رابط المستودع HTTPS</label><input id="gitUrl" value="https://github.com/Itz-Jahid-X/JXE-GLORY-V3.2.git"><label>اسم الفرع (اختياري)</label><input id="gitBranch" placeholder="main"><label>اسم مجلد المشروع (اختياري)</label><input id="gitName" placeholder="JXE-GLORY-V3.2"><p class="muted">الاستيراد الحالي للمستودعات العامة فقط، باستخدام shallow clone لتقليل الوقت والمساحة.</p><div class="row"><button class="primary" onclick="cloneGit()">استيراد المستودع</button><button onclick="closeModal()">إلغاء</button></div><div id="gitProgress" class="muted"></div>`)}async function cloneGit(){let url=$('gitUrl').value,branch=$('gitBranch').value,name=$('gitName').value;$('gitProgress').textContent='جارٍ استيراد المستودع...';try{let d=await api('/api/clone',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,branch,name})});closeModal();cwd=d.path;refresh();toast('تم استيراد المشروع')}catch(e){$('gitProgress').textContent=e.message}}async function gitPull(){if(!cwd){toast('ادخل مجلد مستودع Git أولاً');return}try{let d=await api('/api/git-pull',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:cwd})});toast('تم تحديث Git');refresh()}catch(e){toast(e.message)}}
+async function searchAll(){let q=$('search').value;if(!q)return;try{let d=await api('/api/search?q='+encodeURIComponent(q));$('results').innerHTML='';if(!d.results.length){$('results').textContent='لا توجد نتائج';return}d.results.forEach(r=>{let b=document.createElement('button');b.style.display='block';b.style.width='100%';b.style.textAlign='right';b.style.margin='5px 0';b.textContent=r.path+(r.line?' — سطر '+r.line:'')+(r.kind==='name'?' — اسم':' — محتوى');b.onclick=()=>{let parts=r.path.split('/');cwd=parts.slice(0,-1).join('/');refresh();if(r.line)openFile(r.path);else if(!r.path.includes('.')){cwd=r.path;refresh()}else openFile(r.path)};$('results').append(b)})}catch(e){toast(e.message)}}function download(p){location.href='/api/download?path='+encodeURIComponent(p)}function downloadCurrent(){if(selected)download(selected)}
+function runFolder(path){modal(`<h2>تشغيل المشروع</h2><p class="muted">${esc(path)}</p><label>ملف التشغيل</label><input id="entry" placeholder="app.py أو main.py" value="app.py"><label>ملف الاعتمادات</label><input id="req" value="requirements.txt"><p class="muted">إذا لم يوجد requirements.txt اترك القيمة الافتراضية وسيكمل دون تثبيت حزم.</p><div class="row"><button class="primary" onclick="startProject('${encodeURIComponent(path)}')">تشغيل</button><button onclick="closeModal()">إلغاء</button></div><div class="muted">حد الذاكرة ووقت CPU يحددهما إعداد Render في الخادم.</div>`)}async function startProject(enc){let path=decodeURIComponent(enc),entry=$('entry').value,requirements=$('req').value;try{let d=await api('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,entry,requirements})});activeJob=d.id;lastConfig={path,entry,requirements};$('terminal').textContent=d.log||'[بدء التشغيل]\n';$('jobStatus').textContent='يعمل';closeModal();pollJob();loadJobs();toast('بدأ تشغيل المشروع')}catch(e){toast(e.message)}}function pollJob(){if(poll)clearInterval(poll);poll=setInterval(async()=>{if(!activeJob)return;try{let d=await api('/api/job?id='+activeJob);$('terminal').textContent=d.log;$('terminal').scrollTop=$('terminal').scrollHeight;$('jobStatus').textContent=d.status;if(d.status!=='running'){clearInterval(poll);poll=null;loadJobs()}}catch(e){}},1200)}async function sendCommand(){let command=$('command').value;if(!command.trim())return;$('command').value='';if(!activeJob){toast('اختر عملية تشغيل نشطة من السجل');return}try{let d=await api('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:activeJob,command})});$('terminal').textContent+="\n"+d.output;$('terminal').scrollTop=$('terminal').scrollHeight}catch(e){toast(e.message)}}async function stopRun(){if(!activeJob)return;try{await api('/api/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:activeJob})});toast('تم إرسال طلب الإيقاف')}catch(e){toast(e.message)}}function clearTerminal(){$('terminal').textContent=''}function restartLast(){if(lastConfig)runFolder(lastConfig.path);else toast('اختر مجلداً أولاً')}async function loadJobs(){try{let d=await api('/api/jobs');$('jobs').innerHTML='';if(!d.jobs.length){$('jobs').textContent='لا توجد عمليات سابقة';return}d.jobs.forEach(j=>{let el=document.createElement('div');el.className='job';el.textContent=j.project+' / '+j.entry+' — '+j.status;el.onclick=async()=>{activeJob=j.id;let x=await api('/api/job?id='+j.id);$('terminal').textContent=x.log;$('jobStatus').textContent=x.status;if(x.status==='running')pollJob()};$('jobs').append(el)})}catch(e){$('jobs').textContent=e.message}}
+boot();
+</script></body></html>'''
+
+init_db()
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', '5000')))
