@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """XORE FILE MANAGER V2 - private, single-admin project workspace for Render."""
-import os, io, re, json, time, uuid, shutil, zipfile, tarfile, sqlite3, threading, subprocess, signal, hashlib, tempfile
+import os, io, re, json, time, uuid, shutil, zipfile, tarfile, sqlite3, threading, subprocess, signal, hashlib, tempfile, socket, urllib.request, urllib.error, urllib.parse
 from pathlib import Path
 from functools import wraps
 from contextlib import contextmanager
 from urllib.parse import urlparse
-from flask import Flask, request, jsonify, session, redirect, render_template_string, send_file, abort
+from flask import Flask, request, jsonify, session, redirect, render_template_string, send_file, abort, Response
 from werkzeug.utils import secure_filename
 
 try:
@@ -33,7 +33,7 @@ ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', 'CHANGE_ME_NOW')
 MAX_UPLOAD_MB = int(os.environ.get('MAX_UPLOAD_MB', '500'))
 MAX_PROJECT_MB = int(os.environ.get('MAX_PROJECT_MB', '900'))
 MAX_FILE_EDIT_MB = int(os.environ.get('MAX_FILE_EDIT_MB', '3'))
-MAX_ACTIVE_JOBS = int(os.environ.get('MAX_ACTIVE_JOBS', '1'))
+MAX_ACTIVE_JOBS = int(os.environ.get('MAX_ACTIVE_JOBS', '3'))
 JOB_MEMORY_MB = int(os.environ.get('JOB_MEMORY_MB', '256'))
 JOB_CPU_SECONDS = int(os.environ.get('JOB_CPU_SECONDS', '180'))
 JOB_WALL_SECONDS = int(os.environ.get('JOB_WALL_SECONDS', '3600'))
@@ -72,12 +72,16 @@ def init_db():
         CREATE TABLE IF NOT EXISTS jobs(
           id TEXT PRIMARY KEY, project TEXT NOT NULL, entry TEXT NOT NULL,
           status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
-          log TEXT NOT NULL DEFAULT '', exit_code INTEGER, pid INTEGER
+          log TEXT NOT NULL DEFAULT '', exit_code INTEGER, pid INTEGER,
+          slug TEXT, port INTEGER
         );
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         ''')
         # Processes cannot survive a Render deploy/restart. Preserve their logs and mark them honestly.
         con.execute("UPDATE jobs SET status='interrupted', updated=? WHERE status='running'", (time.time(),))
+        cols = {r['name'] for r in con.execute('PRAGMA table_info(jobs)').fetchall()}
+        if 'slug' not in cols: con.execute('ALTER TABLE jobs ADD COLUMN slug TEXT')
+        if 'port' not in cols: con.execute('ALTER TABLE jobs ADD COLUMN port INTEGER')
 
 
 def require_login(fn):
@@ -564,6 +568,10 @@ def run_project():
     try:
         folder = project_folder(d.get('path', ''))
         entry = clean_rel(d.get('entry', ''))
+        slug = str(d.get('slug', '')).strip().lower()
+        if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?', slug):
+            return jsonify(error='اسم الرابط يجب أن يكون إنجليزياً: حروف صغيرة وأرقام وشرطة فقط، من 1 إلى 40 حرفاً.'), 400
+        if slug in ('api','static','favicon','robots','admin','login'): return jsonify(error='هذا الاسم محجوز، اختر اسماً آخر.'), 409
         if not entry: return jsonify(error='حدد ملف التشغيل'), 400
         entry_path = safe_path((Path(rel_path(folder)) / entry).as_posix())
         if not entry_path.is_file() or entry_path.is_symlink(): return jsonify(error='ملف التشغيل غير موجود'), 404
@@ -572,6 +580,9 @@ def run_project():
             current = active_jobs()
             if len(current) >= MAX_ACTIVE_JOBS:
                 return jsonify(error=f'حد العمليات النشطة هو {MAX_ACTIVE_JOBS}. أوقف عملية أو انتظر انتهاءها.'), 429
+        with db() as con:
+            conflict = con.execute("SELECT id FROM jobs WHERE slug=? AND status='running'", (slug,)).fetchone()
+        if conflict: return jsonify(error='اسم الرابط مستخدم من مشروع يعمل حالياً.'), 409
         req_name = clean_rel(d.get('requirements', 'requirements.txt'))
         venv = folder / '.venv'
         log_header = f'\n[XORE] بدء تشغيل {entry}\n[XORE] حد الذاكرة للعملية: {JOB_MEMORY_MB}MB | CPU: {JOB_CPU_SECONDS}s\n'
@@ -590,18 +601,23 @@ def run_project():
                 return jsonify(error='ملف الاعتمادات المحدد غير موجود'), 404
         python_bin = str(venv / 'bin' / 'python') if (venv / 'bin' / 'python').exists() else 'python'
         job_id = uuid.uuid4().hex[:12]
+        internal_port = allocate_internal_port()
+        public_base = request.host_url.rstrip('/') + '/' + slug
+        child_env = os.environ.copy()
+        child_env.update({'PORT': str(internal_port), 'HOST': '0.0.0.0', 'XORE_PORT': str(internal_port),
+                          'XORE_SLUG': slug, 'XORE_BASE_PATH': '/' + slug, 'XORE_PUBLIC_URL': public_base})
         command, preexec = limited_command([python_bin, '-u', str(entry_path)])
         proc = subprocess.Popen(command, cwd=str(folder), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, bufsize=1,
-                                start_new_session=True, preexec_fn=preexec)
+                                start_new_session=True, preexec_fn=preexec, env=child_env)
         with db() as con:
-            con.execute('INSERT INTO jobs(id,project,entry,status,created,updated,log,pid) VALUES(?,?,?,?,?,?,?,?)',
-                        (job_id, rel_path(folder), entry, 'running', time.time(), time.time(), log_header, proc.pid))
+            con.execute('INSERT INTO jobs(id,project,entry,status,created,updated,log,pid,slug,port) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        (job_id, rel_path(folder), entry, 'running', time.time(), time.time(), log_header, proc.pid, slug, internal_port))
         with LOCK: PROCESSES[job_id] = proc
         started_at = time.time()
         threading.Thread(target=reader, args=(job_id, proc, started_at), daemon=True).start()
         threading.Thread(target=wall_watchdog, args=(job_id, proc, started_at), daemon=True).start()
-        return jsonify(ok=True, id=job_id, log=log_header)
+        return jsonify(ok=True, id=job_id, log=log_header, slug=slug, port=internal_port, url=public_base)
     except Exception as e:
         return jsonify(error=str(e)), 400
 
@@ -610,7 +626,7 @@ def run_project():
 @require_login
 def jobs():
     with db() as con:
-        rows = con.execute('SELECT id,project,entry,status,created,updated,exit_code FROM jobs ORDER BY created DESC LIMIT 50').fetchall()
+        rows = con.execute('SELECT id,project,entry,status,created,updated,exit_code,slug,port FROM jobs ORDER BY created DESC LIMIT 50').fetchall()
     return jsonify(jobs=[dict(r) for r in rows])
 
 
@@ -621,7 +637,8 @@ def job_detail():
     with db() as con: row = con.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
     if not row: return jsonify(error='العملية غير موجودة'), 404
     return jsonify(id=row['id'], project=row['project'], entry=row['entry'], status=row['status'],
-                   log=row['log'], exit_code=row['exit_code'])
+                   log=row['log'], exit_code=row['exit_code'], slug=row['slug'], port=row['port'],
+                   url=(request.host_url.rstrip('/') + '/' + row['slug']) if row['slug'] else None)
 
 
 @app.post('/api/command')
@@ -661,6 +678,85 @@ def stop_job():
     return jsonify(ok=True)
 
 
+def allocate_internal_port():
+    # Reserve an ephemeral loopback port; the child binds to this port after launch.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def active_project_for_slug(slug):
+    with db() as con:
+        return con.execute("SELECT id,project,entry,status,port FROM jobs WHERE slug=? ORDER BY created DESC LIMIT 1", (slug,)).fetchone()
+
+
+def proxy_project(slug, subpath=''):
+    row = active_project_for_slug(slug)
+    if not row or row['status'] != 'running' or not row['port']:
+        return Response('المشروع غير نشط حالياً أو لم يبدأ خادم HTTP بعد.', status=404, content_type='text/plain; charset=utf-8')
+    tail = '/' + subpath if subpath else '/'
+    target = f"http://127.0.0.1:{int(row['port'])}{tail}"
+    if request.query_string:
+        target += '?' + request.query_string.decode('latin1')
+    excluded = {'host','content-length','connection','transfer-encoding','accept-encoding'}
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in excluded}
+    headers['X-Forwarded-Host'] = request.host
+    headers['X-Forwarded-Proto'] = request.scheme
+    headers['X-Forwarded-Prefix'] = '/' + slug
+    data = request.get_data() if request.method not in ('GET','HEAD') else None
+    req = urllib.request.Request(target, data=data, headers=headers, method=request.method)
+    try:
+        upstream = urllib.request.urlopen(req, timeout=25)
+        body = upstream.read()
+        status = upstream.status
+        response_headers = upstream.headers
+    except urllib.error.HTTPError as e:
+        body, status, response_headers = e.read(), e.code, e.headers
+    except Exception as e:
+        return Response('تعذر الاتصال بالتطبيق: ' + str(e), status=502, content_type='text/plain; charset=utf-8')
+    out_headers = {}
+    for key, value in response_headers.items():
+        low = key.lower()
+        if low in ('connection','transfer-encoding','content-length','content-encoding','keep-alive'):
+            continue
+        if low == 'location':
+            # Keep same-app absolute redirects inside the project prefix.
+            if value.startswith('/') and not value.startswith('/' + slug + '/'):
+                value = '/' + slug + value
+        if low == 'set-cookie':
+            value = re.sub(r'(?i)path=/', 'Path=/' + slug + '/', value)
+        out_headers[key] = value
+    content_type = response_headers.get('Content-Type', '')
+    if 'text/html' in content_type.lower():
+        try:
+            html = body.decode(response_headers.get_content_charset() or 'utf-8')
+            prefix = '/' + slug
+            # Rewrite common root-relative HTML resources and form actions.
+            html = re.sub(r'(?i)(\b(?:href|src|action|poster)=([\"\']))/(?!/|'+re.escape(slug)+r'/)', lambda m: m.group(1) + prefix + '/', html)
+            body = html.encode(response_headers.get_content_charset() or 'utf-8')
+        except Exception:
+            pass
+    return Response(body, status=status, headers=out_headers)
+
+
+@app.route('/<slug>', methods=['GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD'])
+def project_root_proxy(slug):
+    if slug in ('api', 'static', 'favicon.ico', 'robots.txt'):
+        abort(404)
+    row = active_project_for_slug(slug)
+    if not row:
+        abort(404)
+    return redirect('/' + slug + '/', code=307)
+
+
+@app.route('/<slug>/', defaults={'subpath': ''}, methods=['GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD'])
+@app.route('/<slug>/<path:subpath>', methods=['GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD'])
+def project_path_proxy(slug, subpath):
+    if slug in ('api', 'static', 'favicon.ico', 'robots.txt'):
+        abort(404)
+    return proxy_project(slug, subpath)
+
+
 @app.get('/api/health')
 def health():
     # Minimal health check; do not expose private workspace or secrets.
@@ -675,6 +771,11 @@ def too_large(_):
 PAGE = r'''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#09090e"><title>XORE FILE MANAGER</title>
 <style>
 :root{--bg:#09090e;--panel:#11111a;--panel2:#181823;--line:#2b2b3a;--red:#ff3158;--txt:#f5f5fa;--muted:#9999ad;--green:#60e6a4}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 80% -15%,#421326 0,transparent 42%),var(--bg);color:var(--txt);font-family:system-ui,-apple-system,Segoe UI,sans-serif}header{height:68px;display:flex;align-items:center;justify-content:space-between;padding:0 22px;border-bottom:1px solid var(--line);background:#0b0b11ed;position:sticky;top:0;z-index:10;backdrop-filter:blur(16px)}.brand{font-weight:950;letter-spacing:1px}.brand b{color:var(--red)}.wrap{max-width:1600px;margin:auto;padding:20px}.panel,.stat,.toolbar{background:var(--panel);border:1px solid var(--line);border-radius:15px}.toolbar{padding:12px;display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}button,.btn{border:1px solid var(--line);background:var(--panel2);color:var(--txt);padding:10px 13px;border-radius:10px;cursor:pointer;font-weight:650}button:hover{border-color:var(--red)}.primary{background:var(--red);border-color:var(--red);color:white}.danger{color:#ff8498}input,textarea,select{background:#09090f;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:11px;outline:none;min-width:0}input:focus,textarea:focus{border-color:var(--red)}.search{flex:1;min-width:180px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}.stat{padding:13px}.stat strong{font-size:20px;display:block}.stat span,.muted{color:var(--muted);font-size:12px}.layout{display:grid;grid-template-columns:minmax(240px,340px) minmax(0,1fr);gap:14px}.panel{padding:15px;min-width:0}.panel h3{font-size:15px;margin:0 0 12px}.file{display:flex;align-items:center;gap:9px;padding:10px;border-radius:9px;border:1px solid transparent;user-select:none;cursor:pointer}.file:hover,.file.active{background:#24141e;border-color:#63223a}.fname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.file small{color:var(--muted)}.crumb{font-size:12px;color:var(--muted);margin-bottom:10px;word-break:break-all}.editor{width:100%;min-height:380px;resize:vertical;direction:ltr;text-align:left;white-space:pre;tab-size:4;font:13px/1.65 ui-monospace,monospace}.row{display:flex;gap:8px;flex-wrap:wrap;margin:9px 0}.row input{flex:1}.hidden{display:none!important}#terminal{height:280px;overflow:auto;background:#050609;border:1px solid #292938;border-radius:10px;padding:12px;color:#b9f7c8;font:12px/1.6 ui-monospace,monospace;direction:ltr;text-align:left;white-space:pre-wrap}.context{position:fixed;z-index:30;min-width:190px;background:#191923;border:1px solid #555;border-radius:12px;padding:7px;box-shadow:0 15px 50px #000b}.context button{display:block;width:100%;text-align:right;border:0;margin:2px 0}.modal{position:fixed;inset:0;background:#000b;z-index:40;display:grid;place-items:center;padding:14px}.dialog{width:min(620px,100%);max-height:90vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px}.dialog h2{margin:0 0 12px}.dialog label{display:block;margin:12px 0 5px}.dialog input{width:100%}.login{max-width:390px;margin:13vh auto;padding:24px}.login input{width:100%;margin:9px 0}#toast{position:fixed;bottom:18px;left:18px;background:#252530;padding:12px 16px;border-radius:10px;z-index:60;display:none;max-width:90vw}.pill{font-size:11px;color:var(--green);border:1px solid #23553d;padding:4px 8px;border-radius:20px}.section-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.job{padding:9px;border:1px solid var(--line);border-radius:9px;margin:6px 0;cursor:pointer}.job:hover{border-color:var(--red)}@media(max-width:850px){.wrap{padding:11px}.layout{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}header{padding:0 12px}.panel{padding:12px}}@media(max-width:430px){.stats{grid-template-columns:1fr 1fr}.stats .stat:last-child{grid-column:span 2}}
+
+/* Mobile-first comfort layer */
+:root{color-scheme:dark}button,input,textarea{font:inherit}button{min-height:42px;touch-action:manipulation}input,textarea{font-size:16px}header{min-height:64px;height:auto;gap:10px;flex-wrap:wrap;padding-top:10px;padding-bottom:10px}.brand{font-size:clamp(15px,4vw,21px)}.wrap{padding:clamp(10px,2.5vw,22px)}.panel,.stat,.toolbar{border-radius:18px;box-shadow:0 12px 36px #0002}.toolbar{position:relative;gap:9px}.layout{align-items:start}.file{min-height:48px}.job{min-height:44px;display:flex;align-items:center;word-break:break-word}#terminal{min-height:220px;font-size:13px}.dialog{border-radius:22px}.dialog input{min-height:48px}
+@media(max-width:700px){header{position:sticky;top:0}.wrap{padding:10px}.toolbar>*{flex:1 1 calc(50% - 8px)}.toolbar .search{flex:1 1 100%;order:-1}.toolbar button{min-height:46px}.layout{grid-template-columns:minmax(0,1fr);gap:11px}.panel{padding:13px}.stats{gap:7px}.stat{padding:10px;min-width:0}.stat strong{font-size:17px;overflow-wrap:anywhere}.stat span{font-size:11px}.editor{min-height:48vh;font-size:13px}.row>*{min-width:0}.row input{flex-basis:100%;width:100%}#terminal{height:34vh;min-height:190px}.section-title{gap:8px;flex-wrap:wrap}}
+@media(max-width:390px){.pill{display:none}.stats{grid-template-columns:1fr 1fr}.stats .stat:last-child{grid-column:span 2}.toolbar>*{flex-basis:100%}.brand{font-size:15px}}
 </style></head><body><header><div class="brand">XORE <b>FILE MANAGER</b></div><div><span class="pill">PRIVATE WORKSPACE</span> <button onclick="logout()">خروج</button></div></header>
 <div id="loginBox" class="login panel hidden"><h2>تسجيل الدخول</h2><p class="muted">مساحة عمل خاصة بالمدير</p><input id="password" type="password" placeholder="كلمة مرور المدير"><button class="primary" style="width:100%" onclick="login()">دخول</button></div>
 <main id="app" class="wrap hidden"><div class="stats"><div class="stat"><strong id="count">0</strong><span>العناصر في المجلد</span></div><div class="stat"><strong id="pathLabel">/</strong><span>المسار الحالي</span></div><div class="stat"><strong id="usage">—</strong><span>حجم مساحة العمل</span></div></div>
@@ -694,7 +795,7 @@ async function openFile(p){try{let d=await api('/api/file?path='+encodeURICompon
 async function uploadFiles(files){for(let f of files){let fd=new FormData();fd.append('file',f);fd.append('path',cwd);try{await api('/api/upload',{method:'POST',body:fd})}catch(e){toast(e.message)}}$('upload').value='';refresh();toast('اكتمل رفع الملفات')}async function uploadArchive(f){if(!f)return;let fd=new FormData();fd.append('file',f);fd.append('path',cwd);try{let d=await api('/api/extract',{method:'POST',body:fd});toast('تم الاستخراج: '+d.path);refresh()}catch(e){toast(e.message)}$('archive').value=''}
 function showGit(){modal(`<h2>استيراد مشروع من GitHub</h2><label>رابط المستودع HTTPS</label><input id="gitUrl" value="https://github.com/Itz-Jahid-X/JXE-GLORY-V3.2.git"><label>اسم الفرع (اختياري)</label><input id="gitBranch" placeholder="main"><label>اسم مجلد المشروع (اختياري)</label><input id="gitName" placeholder="JXE-GLORY-V3.2"><p class="muted">الاستيراد الحالي للمستودعات العامة فقط، باستخدام shallow clone لتقليل الوقت والمساحة.</p><div class="row"><button class="primary" onclick="cloneGit()">استيراد المستودع</button><button onclick="closeModal()">إلغاء</button></div><div id="gitProgress" class="muted"></div>`)}async function cloneGit(){let url=$('gitUrl').value,branch=$('gitBranch').value,name=$('gitName').value;$('gitProgress').textContent='جارٍ استيراد المستودع...';try{let d=await api('/api/clone',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,branch,name})});closeModal();cwd=d.path;refresh();toast('تم استيراد المشروع')}catch(e){$('gitProgress').textContent=e.message}}async function gitPull(){if(!cwd){toast('ادخل مجلد مستودع Git أولاً');return}try{let d=await api('/api/git-pull',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:cwd})});toast('تم تحديث Git');refresh()}catch(e){toast(e.message)}}
 async function searchAll(){let q=$('search').value;if(!q)return;try{let d=await api('/api/search?q='+encodeURIComponent(q));$('results').innerHTML='';if(!d.results.length){$('results').textContent='لا توجد نتائج';return}d.results.forEach(r=>{let b=document.createElement('button');b.style.display='block';b.style.width='100%';b.style.textAlign='right';b.style.margin='5px 0';b.textContent=r.path+(r.line?' — سطر '+r.line:'')+(r.kind==='name'?' — اسم':' — محتوى');b.onclick=()=>{let parts=r.path.split('/');cwd=parts.slice(0,-1).join('/');refresh();if(r.line)openFile(r.path);else if(!r.path.includes('.')){cwd=r.path;refresh()}else openFile(r.path)};$('results').append(b)})}catch(e){toast(e.message)}}function download(p){location.href='/api/download?path='+encodeURIComponent(p)}function downloadCurrent(){if(selected)download(selected)}
-function runFolder(path){modal(`<h2>تشغيل المشروع</h2><p class="muted">${esc(path)}</p><label>ملف التشغيل</label><input id="entry" placeholder="app.py أو main.py" value="app.py"><label>ملف الاعتمادات</label><input id="req" value="requirements.txt"><p class="muted">إذا لم يوجد requirements.txt اترك القيمة الافتراضية وسيكمل دون تثبيت حزم.</p><div class="row"><button class="primary" onclick="startProject('${encodeURIComponent(path)}')">تشغيل</button><button onclick="closeModal()">إلغاء</button></div><div class="muted">حد الذاكرة ووقت CPU يحددهما إعداد Render في الخادم.</div>`)}async function startProject(enc){let path=decodeURIComponent(enc),entry=$('entry').value,requirements=$('req').value;try{let d=await api('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,entry,requirements})});activeJob=d.id;lastConfig={path,entry,requirements};$('terminal').textContent=d.log||'[بدء التشغيل]\n';$('jobStatus').textContent='يعمل';closeModal();pollJob();loadJobs();toast('بدأ تشغيل المشروع')}catch(e){toast(e.message)}}function pollJob(){if(poll)clearInterval(poll);poll=setInterval(async()=>{if(!activeJob)return;try{let d=await api('/api/job?id='+activeJob);$('terminal').textContent=d.log;$('terminal').scrollTop=$('terminal').scrollHeight;$('jobStatus').textContent=d.status;if(d.status!=='running'){clearInterval(poll);poll=null;loadJobs()}}catch(e){}},1200)}async function sendCommand(){let command=$('command').value;if(!command.trim())return;$('command').value='';if(!activeJob){toast('اختر عملية تشغيل نشطة من السجل');return}try{let d=await api('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:activeJob,command})});$('terminal').textContent+="\n"+d.output;$('terminal').scrollTop=$('terminal').scrollHeight}catch(e){toast(e.message)}}async function stopRun(){if(!activeJob)return;try{await api('/api/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:activeJob})});toast('تم إرسال طلب الإيقاف')}catch(e){toast(e.message)}}function clearTerminal(){$('terminal').textContent=''}function restartLast(){if(lastConfig)runFolder(lastConfig.path);else toast('اختر مجلداً أولاً')}async function loadJobs(){try{let d=await api('/api/jobs');$('jobs').innerHTML='';if(!d.jobs.length){$('jobs').textContent='لا توجد عمليات سابقة';return}d.jobs.forEach(j=>{let el=document.createElement('div');el.className='job';el.textContent=j.project+' / '+j.entry+' — '+j.status;el.onclick=async()=>{activeJob=j.id;let x=await api('/api/job?id='+j.id);$('terminal').textContent=x.log;$('jobStatus').textContent=x.status;if(x.status==='running')pollJob()};$('jobs').append(el)})}catch(e){$('jobs').textContent=e.message}}
+function runFolder(path){let suggested=path.split('/').filter(Boolean).pop()||'my-project';suggested=suggested.toLowerCase().replace(/[^a-z0-9-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,40)||'my-project';modal(`<h2>تشغيل ونشر المشروع</h2><p class="muted">${esc(path)}</p><label>اسم الرابط (بالإنجليزية)</label><input id="slug" value="${esc(suggested)}" placeholder="my-project"><div class="muted" style="margin-top:5px">سيكون الرابط: ${location.origin}/<b id="slugPreview">${esc(suggested)}</b>/</div><label>ملف التشغيل</label><input id="entry" placeholder="app.py أو main.py" value="app.py"><label>ملف الاعتمادات</label><input id="req" value="requirements.txt"><p class="muted">إذا لم يوجد requirements.txt اترك القيمة الافتراضية وسيكمل دون تثبيت حزم.</p><div class="row"><button class="primary" onclick="startProject('${encodeURIComponent(path)}')">تشغيل</button><button onclick="closeModal()">إلغاء</button></div><div class="muted">كل تطبيق يحتاج أن يقرأ PORT من متغيرات البيئة حتى يستمع على المنفذ الداخلي المخصص له.</div>`);$('slug').addEventListener('input',()=>{$('slugPreview').textContent=$('slug').value.toLowerCase()})}async function startProject(enc){let path=decodeURIComponent(enc),entry=$('entry').value,requirements=$('req').value,slug=$('slug').value;try{let d=await api('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,entry,requirements,slug})});activeJob=d.id;lastConfig={path,entry,requirements,slug};$('terminal').textContent=d.log+'\n[XORE] رابط المشروع: '+d.url+'\n[XORE] المنفذ الداخلي: '+d.port+'\n';$('jobStatus').textContent='يعمل';closeModal();pollJob();loadJobs();toast('بدأ تشغيل المشروع: '+d.url)}catch(e){toast(e.message)}}function pollJob(){if(poll)clearInterval(poll);poll=setInterval(async()=>{if(!activeJob)return;try{let d=await api('/api/job?id='+activeJob);$('terminal').textContent=d.log;$('terminal').scrollTop=$('terminal').scrollHeight;$('jobStatus').textContent=d.status;if(d.status!=='running'){clearInterval(poll);poll=null;loadJobs()}}catch(e){}},1200)}async function sendCommand(){let command=$('command').value;if(!command.trim())return;$('command').value='';if(!activeJob){toast('اختر عملية تشغيل نشطة من السجل');return}try{let d=await api('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:activeJob,command})});$('terminal').textContent+="\n"+d.output;$('terminal').scrollTop=$('terminal').scrollHeight}catch(e){toast(e.message)}}async function stopRun(){if(!activeJob)return;try{await api('/api/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:activeJob})});toast('تم إرسال طلب الإيقاف')}catch(e){toast(e.message)}}function clearTerminal(){$('terminal').textContent=''}function restartLast(){if(lastConfig)runFolder(lastConfig.path);else toast('اختر مجلداً أولاً')}async function loadJobs(){try{let d=await api('/api/jobs');$('jobs').innerHTML='';if(!d.jobs.length){$('jobs').textContent='لا توجد عمليات سابقة';return}d.jobs.forEach(j=>{let el=document.createElement('div');el.className='job';el.textContent=j.project+' / '+j.entry+' — '+j.status+(j.slug?' | /'+j.slug+'/':'');el.onclick=async()=>{activeJob=j.id;let x=await api('/api/job?id='+j.id);$('terminal').textContent=x.log;$('jobStatus').textContent=x.status;if(x.status==='running')pollJob()};$('jobs').append(el)})}catch(e){$('jobs').textContent=e.message}}
 boot();
 </script></body></html>'''
 
